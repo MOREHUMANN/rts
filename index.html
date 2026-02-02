@@ -50,6 +50,25 @@
             gap: 10px;
         }
 
+        .context-panel {
+            top: 50%;
+            right: 20px;
+            transform: translateY(-50%);
+            width: 250px;
+            display: none; /* Hidden by default */
+            flex-direction: column;
+            gap: 10px;
+        }
+
+        .panel-title {
+            font-size: 1.2em;
+            border-bottom: 1px solid #555;
+            padding-bottom: 5px;
+            margin-bottom: 5px;
+            text-align: center;
+            color: #00ffff;
+        }
+
         button {
             background: #222;
             color: #fff;
@@ -59,6 +78,7 @@
             font-family: inherit;
             font-weight: bold;
             transition: background 0.2s;
+            text-align: left;
         }
 
         button:hover {
@@ -72,6 +92,7 @@
         button:disabled {
             opacity: 0.5;
             cursor: not-allowed;
+            color: #888;
         }
 
         .resource-icon {
@@ -81,8 +102,8 @@
             margin-right: 5px;
         }
 
-        .iron { background-color: #aaa; }
-        .copper { background-color: #d94; }
+        .iron { background-color: #ccc; box-shadow: 0 0 5px #fff; }
+        .copper { background-color: #b87333; box-shadow: 0 0 5px #d94; }
 
     </style>
 </head>
@@ -94,6 +115,19 @@
         <div id="resources" class="ui-panel">
             <div><span class="resource-icon iron"></span>Iron: <span id="iron-count">500</span></div>
             <div style="margin-top: 5px;"><span class="resource-icon copper"></span>Copper: <span id="copper-count">500</span></div>
+        </div>
+
+        <!-- Selection Panels -->
+        <div id="core-panel" class="ui-panel context-panel">
+            <div class="panel-title">SYSTEM CORE</div>
+            <button id="btn-toggle-range">Toggle Range Overlay</button>
+        </div>
+
+        <div id="collector-panel" class="ui-panel context-panel">
+            <div class="panel-title">COLLECTOR HUB</div>
+            <button id="btn-add-iron">ADD IRON LINK (20 Fe)</button>
+            <button id="btn-add-copper">ADD COPPER LINK (20 Fe)</button>
+            <button id="btn-overclock">OVERCLOCK (100 Cu)</button>
         </div>
 
         <div id="controls" class="ui-panel">
@@ -111,8 +145,8 @@
             collector: '#00ffff',
             general: '#ffff00', // Yellow
             generalDisconnected: '#888888',
-            iron: '#aaaaaa',
-            copper: '#dd9944',
+            iron: '#cccccc', // Silver
+            copper: '#b87333', // Bronze
             validBuild: 'rgba(0, 255, 0, 0.3)',
             invalidBuild: 'rgba(255, 0, 0, 0.3)'
         };
@@ -120,7 +154,9 @@
         const CONFIG = {
             connectionRange: 300,
             generalSpeed: 200,
-            collectorCost: { iron: 50, copper: 50 }
+            collectorCost: { iron: 50, copper: 50 },
+            linkCost: 20,
+            overclockCost: 100
         };
 
         // --- Game State ---
@@ -132,9 +168,13 @@
                 mode: 'SELECT' // SELECT, BUILD_COLLECTOR
             },
             entities: {
-                buildings: [], // { id, type, x, y, range, connected }
+                buildings: [], // { id, type, x, y, range, connected, rotation, miningLinks, overclocked }
                 units: [],     // { id, type, x, y, targetX, targetY }
                 ores: []       // { id, type, x, y, amount }
+            },
+            ui: {
+                selectedEntity: null,
+                showRange: false
             },
             lastTime: 0
         };
@@ -250,9 +290,100 @@
 
         canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 
+        // --- UI Button Handlers ---
+        document.getElementById('btn-toggle-range').addEventListener('click', () => {
+             state.ui.showRange = !state.ui.showRange;
+        });
+
+        document.getElementById('btn-add-iron').addEventListener('click', () => {
+             addLink('IRON');
+        });
+
+        document.getElementById('btn-add-copper').addEventListener('click', () => {
+             addLink('COPPER');
+        });
+
+        document.getElementById('btn-overclock').addEventListener('click', () => {
+             const b = state.ui.selectedEntity;
+             if (!b || b.type !== 'COLLECTOR') return;
+             if (state.resources.copper < CONFIG.overclockCost) return;
+
+             state.resources.copper -= CONFIG.overclockCost;
+             b.overclocked = true;
+        });
+
+        function addLink(type) {
+             const b = state.ui.selectedEntity;
+             if (!b || b.type !== 'COLLECTOR') return;
+             if (state.resources.iron < CONFIG.linkCost) return;
+
+             // Find nearest inactive ore of type within range
+             let nearest = null;
+             let minDst = CONFIG.connectionRange;
+
+             state.entities.ores.forEach(o => {
+                 if (o.type !== type) return;
+                 // Check if already linked by THIS building
+                 if (b.miningLinks.includes(o.id)) return;
+                 // (Optional: Check if linked by ANY building? Prompt implies simple "inactive".
+                 // Let's assume an ore can support multiple miners or just one.
+                 // "Inactive" usually means "Not currently mined". Let's restrict to one link globally.)
+                 const isMined = state.entities.buildings.some(build => build.miningLinks.includes(o.id));
+                 if (isMined) return;
+
+                 const dst = Math.hypot(o.x - b.x, o.y - b.y);
+                 if (dst < minDst) {
+                     minDst = dst;
+                     nearest = o;
+                 }
+             });
+
+             if (nearest) {
+                 state.resources.iron -= CONFIG.linkCost;
+                 b.miningLinks.push(nearest.id);
+             } else {
+                 console.log("No inactive ore in range.");
+             }
+        }
+
+
         function handleLeftClick() {
             if (state.input.mode === 'BUILD_COLLECTOR') {
                 tryBuildCollector();
+            } else {
+                // Select Object
+                const x = state.input.mouse.worldX;
+                const y = state.input.mouse.worldY;
+
+                // Hit test buildings
+                let hit = null;
+                // Reverse iterate to click top-most
+                for (let i = state.entities.buildings.length - 1; i >= 0; i--) {
+                    const b = state.entities.buildings[i];
+                    // Radius ~15-20. Let's use 20 for easier clicking
+                    if (Math.hypot(b.x - x, b.y - y) < 25) {
+                        hit = b;
+                        break;
+                    }
+                }
+
+                selectEntity(hit);
+            }
+        }
+
+        function selectEntity(entity) {
+            state.ui.selectedEntity = entity;
+
+            // Hide all panels first
+            document.getElementById('core-panel').style.display = 'none';
+            document.getElementById('collector-panel').style.display = 'none';
+
+            if (!entity) return;
+
+            if (entity.type === 'CORE') {
+                document.getElementById('core-panel').style.display = 'flex';
+            } else if (entity.type === 'COLLECTOR') {
+                document.getElementById('collector-panel').style.display = 'flex';
             }
         }
 
@@ -295,33 +426,14 @@
                 y: y,
                 range: CONFIG.connectionRange,
                 connectedTo: nearest,
-                miningTarget: null
+                rotation: 0,
+                miningLinks: [],
+                overclocked: false
             };
 
-            // 4. Check for Ore Nodes nearby (Auto-Mining)
-            // Radius for mining is also connectionRange (300px) as per "if valid, draw tether... increase resources"
-            // The prompt says: "If a Collector is built near an Ore Node... draw a beam"
-            // Let's assume the same radius 300px.
-            let closestOre = null;
-            let minOreDist = CONFIG.connectionRange; // Must be within range
-
-            state.entities.ores.forEach(ore => {
-                const d = Math.hypot(ore.x - x, ore.y - y);
-                if (d <= minOreDist) {
-                    minOreDist = d;
-                    closestOre = ore;
-                }
-            });
-
-            if (closestOre) {
-                newBuilding.miningTarget = closestOre.id;
-            }
+            // NOTE: Auto-mining removed in v1.1 in favor of manual linking
 
             state.entities.buildings.push(newBuilding);
-
-            // Exit build mode logic? Optional.
-            // RTS usually lets you shift-click to build multiple.
-            // For now, let's stay in build mode for convenience, unless user cancels.
         }
 
         // --- Main Game Loop ---
@@ -344,7 +456,10 @@
                 x: 0,
                 y: 0,
                 range: CONFIG.connectionRange,
-                connectedTo: null
+                connectedTo: null,
+                rotation: 0,
+                miningLinks: [],
+                overclocked: false
             });
 
             // Spawn General
@@ -358,18 +473,29 @@
                 connected: true
             });
 
-            // Spawn Ores
-            for (let i = 0; i < 20; i++) {
+            // Spawn Ores (120 Nodes in dense clusters)
+            const numClusters = 12;
+            const nodesPerCluster = 10;
+
+            for (let c = 0; c < numClusters; c++) {
                 const angle = Math.random() * Math.PI * 2;
-                // Random radius between 300 and 2000 to avoid spawning on top of core
-                const r = 300 + Math.random() * 1700;
-                state.entities.ores.push({
-                    id: 'ore_' + i,
-                    type: Math.random() > 0.5 ? 'IRON' : 'COPPER',
-                    x: Math.cos(angle) * r,
-                    y: Math.sin(angle) * r,
-                    amount: Infinity
-                });
+                const r = 300 + Math.random() * 2200; // 300 to 2500
+                const clusterX = Math.cos(angle) * r;
+                const clusterY = Math.sin(angle) * r;
+                const type = Math.random() > 0.5 ? 'IRON' : 'COPPER'; // Cluster type
+
+                for (let i = 0; i < nodesPerCluster; i++) {
+                    const offsetAngle = Math.random() * Math.PI * 2;
+                    const offsetR = Math.random() * 150; // tight cluster
+
+                    state.entities.ores.push({
+                        id: 'ore_' + c + '_' + i,
+                        type: type,
+                        x: clusterX + Math.cos(offsetAngle) * offsetR,
+                        y: clusterY + Math.sin(offsetAngle) * offsetR,
+                        amount: Infinity
+                    });
+                }
             }
         }
 
@@ -403,16 +529,33 @@
                 }
             });
 
-            // 2. Mining Logic (Ticker)
-            // Add resources every second. simpler: add dt * rate
+            // 2. Building Animation (Rotation)
             state.entities.buildings.forEach(b => {
-                if (b.miningTarget) {
-                    const ore = state.entities.ores.find(o => o.id === b.miningTarget);
-                    if (ore) {
-                        const amount = 1 * dt; // 1 per second
-                        if (ore.type === 'IRON') state.resources.iron += amount;
-                        if (ore.type === 'COPPER') state.resources.copper += amount;
-                    }
+                if (b.type === 'COLLECTOR') {
+                    // 1 degree per frame @ 60fps ~ 60 deg/sec.
+                    // Let's do 1 radian per second roughly?
+                    // 1 deg per frame is fast. Prompt says "1 degree per frame".
+                    // 60 fps = 60 degrees/sec.
+                    b.rotation += (Math.PI / 180) * 1 * (dt * 60); // approx match to frame-based logic
+                }
+            });
+
+            // 3. Mining Logic (Ticker)
+            // Iterate over all links in all buildings
+            state.entities.buildings.forEach(b => {
+                // Determine rate based on overclock
+                const multiplier = b.overclocked ? 2 : 1;
+                const baseRate = 1; // 1 per sec
+                const rate = baseRate * multiplier * dt;
+
+                if (b.miningLinks) {
+                    b.miningLinks.forEach(oreId => {
+                        const ore = state.entities.ores.find(o => o.id === oreId);
+                        if (ore) {
+                            if (ore.type === 'IRON') state.resources.iron += rate;
+                            if (ore.type === 'COPPER') state.resources.copper += rate;
+                        }
+                    });
                 }
             });
 
@@ -424,6 +567,29 @@
             const canAfford = state.resources.iron >= CONFIG.collectorCost.iron &&
                               state.resources.copper >= CONFIG.collectorCost.copper;
             document.getElementById('btn-build-collector').disabled = !canAfford;
+
+            updateSelectionUI();
+        }
+
+        function updateSelectionUI() {
+            // Update button states in panels based on costs
+            const addIronBtn = document.getElementById('btn-add-iron');
+            const addCopperBtn = document.getElementById('btn-add-copper');
+            const overclockBtn = document.getElementById('btn-overclock');
+
+            if (state.ui.selectedEntity && state.ui.selectedEntity.type === 'COLLECTOR') {
+                 addIronBtn.disabled = state.resources.iron < CONFIG.linkCost;
+                 addCopperBtn.disabled = state.resources.iron < CONFIG.linkCost; // Cost is Fe for both links
+
+                 // Disable overclock if already done or cant afford
+                 if (state.ui.selectedEntity.overclocked) {
+                     overclockBtn.innerText = "OVERCLOCKED (ACTIVE)";
+                     overclockBtn.disabled = true;
+                 } else {
+                     overclockBtn.innerText = "OVERCLOCK (100 Cu)";
+                     overclockBtn.disabled = state.resources.copper < CONFIG.overclockCost;
+                 }
+            }
         }
 
         function draw() {
@@ -471,44 +637,73 @@
         }
 
         function drawEntities() {
-            // Ores
+            // 1. Draw Range Overlay (if enabled)
+            if (state.ui.showRange) {
+                ctx.strokeStyle = 'rgba(255, 255, 255, 0.1)';
+                ctx.lineWidth = 1;
+                state.entities.buildings.forEach(b => {
+                    const pos = worldToScreen(b.x, b.y);
+                    const r = CONFIG.connectionRange * state.camera.zoom;
+                    ctx.beginPath();
+                    ctx.arc(pos.x, pos.y, r, 0, Math.PI * 2);
+                    ctx.stroke();
+                });
+            }
+
+            // 2. Ores
             state.entities.ores.forEach(ore => {
                 const pos = worldToScreen(ore.x, ore.y);
-                const size = 20 * state.camera.zoom;
+                const size = 20 * state.camera.zoom; // Diameter
 
-                ctx.fillStyle = ore.type === 'IRON' ? COLORS.iron : COLORS.copper;
+                const color = ore.type === 'IRON' ? COLORS.iron : COLORS.copper;
+                const glowColor = ore.type === 'IRON' ? '#ffffff' : '#dd9944'; // White vs Orange glow
 
-                if (ore.type === 'IRON') {
-                    // Square
-                    ctx.fillRect(pos.x - size / 2, pos.y - size / 2, size, size);
-                } else {
-                    // Triangle
-                    ctx.beginPath();
-                    ctx.moveTo(pos.x, pos.y - size / 2);
-                    ctx.lineTo(pos.x + size / 2, pos.y + size / 2);
-                    ctx.lineTo(pos.x - size / 2, pos.y + size / 2);
-                    ctx.fill();
-                }
-            });
+                ctx.fillStyle = color;
+                ctx.shadowBlur = 10;
+                ctx.shadowColor = glowColor;
 
-            // Buildings (With Glow)
-            ctx.shadowBlur = 15;
-            ctx.shadowColor = COLORS.tether;
-
-            state.entities.buildings.forEach(b => {
-                const pos = worldToScreen(b.x, b.y);
-                const radius = 15 * state.camera.zoom;
-
-                ctx.fillStyle = b.type === 'CORE' ? COLORS.core : COLORS.collector;
+                // Circles (as per v1.1)
                 ctx.beginPath();
-                ctx.arc(pos.x, pos.y, radius, 0, Math.PI * 2);
+                ctx.arc(pos.x, pos.y, size / 2, 0, Math.PI * 2);
                 ctx.fill();
             });
-
-            // Reset Shadow
             ctx.shadowBlur = 0;
 
-            // Units
+            // 3. Buildings
+            state.entities.buildings.forEach(b => {
+                const pos = worldToScreen(b.x, b.y);
+
+                if (b.type === 'CORE') {
+                    // Core: Circle (White)
+                    const radius = 15 * state.camera.zoom;
+                    ctx.fillStyle = COLORS.core;
+                    ctx.shadowBlur = 15;
+                    ctx.shadowColor = COLORS.tether;
+                    ctx.beginPath();
+                    ctx.arc(pos.x, pos.y, radius, 0, Math.PI * 2);
+                    ctx.fill();
+                } else {
+                    // Collector: Rotating Hexagon (Cyan)
+                    const radius = 15 * state.camera.zoom;
+                    ctx.fillStyle = COLORS.collector;
+                    ctx.shadowBlur = 15;
+                    ctx.shadowColor = COLORS.tether;
+
+                    drawHexagon(pos.x, pos.y, radius, b.rotation);
+                }
+
+                // Selected Highlight
+                if (state.ui.selectedEntity === b) {
+                    ctx.strokeStyle = '#ffffff';
+                    ctx.lineWidth = 2;
+                    ctx.beginPath();
+                    ctx.arc(pos.x, pos.y, 20 * state.camera.zoom, 0, Math.PI * 2);
+                    ctx.stroke();
+                }
+            });
+            ctx.shadowBlur = 0;
+
+            // 4. Units
             state.entities.units.forEach(u => {
                 const pos = worldToScreen(u.x, u.y);
                 const size = 15 * state.camera.zoom;
@@ -523,6 +718,19 @@
                 ctx.lineTo(pos.x - size, pos.y);
                 ctx.fill();
             });
+        }
+
+        function drawHexagon(x, y, r, angle) {
+            ctx.beginPath();
+            for (let i = 0; i < 6; i++) {
+                const theta = angle + i * Math.PI / 3;
+                const hx = x + r * Math.cos(theta);
+                const hy = y + r * Math.sin(theta);
+                if (i === 0) ctx.moveTo(hx, hy);
+                else ctx.lineTo(hx, hy);
+            }
+            ctx.closePath();
+            ctx.fill();
         }
 
         function drawTethers() {
@@ -545,19 +753,26 @@
              ctx.stroke();
 
              // Mining Beams (Different colors)
-             state.entities.buildings.filter(b => b.miningTarget).forEach(b => {
-                 const start = worldToScreen(b.x, b.y);
-                 const target = state.entities.ores.find(o => o.id === b.miningTarget);
-                 if (target) {
-                     const end = worldToScreen(target.x, target.y);
+             state.entities.buildings.forEach(b => {
+                 if (b.miningLinks) {
+                     b.miningLinks.forEach(oreId => {
+                         const target = state.entities.ores.find(o => o.id === oreId);
+                         if (target) {
+                             const start = worldToScreen(b.x, b.y);
+                             const end = worldToScreen(target.x, target.y);
 
-                     ctx.shadowColor = target.type === 'IRON' ? COLORS.iron : COLORS.copper;
-                     ctx.strokeStyle = target.type === 'IRON' ? COLORS.iron : COLORS.copper;
+                             ctx.shadowColor = target.type === 'IRON' ? COLORS.iron : COLORS.copper;
+                             ctx.strokeStyle = target.type === 'IRON' ? COLORS.iron : COLORS.copper;
 
-                     ctx.beginPath();
-                     ctx.moveTo(start.x, start.y);
-                     ctx.lineTo(end.x, end.y);
-                     ctx.stroke();
+                             // Overclock beam width
+                             ctx.lineWidth = (b.overclocked ? 4 : 2) * state.camera.zoom;
+
+                             ctx.beginPath();
+                             ctx.moveTo(start.x, start.y);
+                             ctx.lineTo(end.x, end.y);
+                             ctx.stroke();
+                         }
+                     });
                  }
              });
 
